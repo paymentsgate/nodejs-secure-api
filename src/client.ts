@@ -1,16 +1,55 @@
-import { ApiEndpoints, PRIMARY_CRYPTO_CURRENCY_ID, UserAgent } from "./constants";
-import { AccessTokenRequestDTO, AccessTokenResponseDTO, AccountCredentialsFileScheme, ApiClientConfig, ApiClientConfigFromFile, ApiClientConfigFromKeys, AssetsDTO, CreatePayInDTO, CreatePayInResponseDTO, CreatePayInSyncResponseDTO, CreatePayOutDTO, CreatePayOutResponseDTO, DepositAddressResponse, DepositAddressResponseDTO, ErrorResponseType, GetQuoteDTO, GetQuoteResponseDTO, InvoiceDTO } from "./types";
+import {
+  ApiEndpoints,
+  PRIMARY_CRYPTO_CURRENCY_ID,
+  UserAgent,
+} from './constants';
+import {
+  AccessTokenRequestDTO,
+  AccessTokenResponseDTO,
+  AccountCredentialsFileScheme,
+  ApiClientConfigFromFile,
+  ApiClientConfigFromKeys,
+  AssetsDTO,
+  BanksRequestDto,
+  BanksResponseDTO,
+  CreatePayInDTO,
+  CreatePayInResponseDTO,
+  CreatePayOutDTO,
+  CreatePayOutResponseDTO,
+  CreateTlvDTO,
+  CreateTlvResponseDTO,
+  DepositAddressResponseDTO,
+  ErrorResponseType,
+  GetQuoteNewDTO,
+  GetQuoteNewResponseDTO,
+  GetQuoteTlvDTO,
+  GetQuoteTlvResponseDTO,
+  InvoiceCredentialsDTO,
+  InvoiceDTO,
+} from './types';
 
 import { jwtDecode } from 'jwt-decode';
 
 import * as https from 'https';
 import * as fs from 'fs';
-import * as crypto from 'crypto';
 import dayjs from 'dayjs';
 
-import { ApiClientError, DefaultErrorMessage, ErrorConfigEndpointInvalidUrl, ErrorConfigFileNotParsed, ErrorConfigMismatch, ErrorCredentialsNotFound, ErrorForbiddenRequest, ErrorRequestProcessed, ErrorUnauthorizedRequest } from "./errors";
+import {
+  DefaultErrorMessage,
+  ErrorConfigEndpointInvalidUrl,
+  ErrorConfigFileNotParsed,
+  ErrorConfigMismatch,
+  ErrorForbiddenRequest,
+  ErrorRequestProcessed,
+  ErrorUnauthorizedRequest,
+} from './errors';
 
-type StoreKeys = 'accessToken' | 'refreshToken' | 'publicKey' | 'privateKey' | 'accountId';
+type StoreKeys =
+  | 'accessToken'
+  | 'refreshToken'
+  | 'publicKey'
+  | 'privateKey'
+  | 'accountId';
 const Store = new Map<StoreKeys, string>();
 
 export class ApiClient {
@@ -23,7 +62,7 @@ export class ApiClient {
   constructor(config: ApiClientConfigFromFile | ApiClientConfigFromKeys) {
     if (!config.endpoint) {
       throw new ErrorConfigEndpointInvalidUrl({
-        cause: 'Url is empty' 
+        cause: 'Url is empty',
       });
     }
 
@@ -32,34 +71,36 @@ export class ApiClient {
     } catch (e: any) {
       throw new ErrorConfigEndpointInvalidUrl({
         url: config.endpoint,
-        cause: e.message
+        cause: e.message,
       });
     }
 
     if ((config as ApiClientConfigFromFile).filepath) {
       const filepath = (config as ApiClientConfigFromFile).filepath;
       try {
-        const parsed = JSON.parse(fs.readFileSync(filepath).toString('utf-8')) as AccountCredentialsFileScheme;
+        const parsed = JSON.parse(
+          fs.readFileSync(filepath).toString('utf-8'),
+        ) as AccountCredentialsFileScheme;
 
         if (!parsed.account_id) {
           throw new ErrorConfigFileNotParsed({
             filepath: filepath,
             cause: 'account_id is empty',
-          })
+          });
         }
 
         if (!parsed.public_key) {
           throw new ErrorConfigFileNotParsed({
             filepath: filepath,
             cause: 'public_key is empty',
-          })
+          });
         }
 
         if (!parsed.private_key) {
           throw new ErrorConfigFileNotParsed({
             filepath: filepath,
             cause: 'private_key is empty',
-          })
+          });
         }
 
         this.projectId = parsed.project_id;
@@ -75,11 +116,15 @@ export class ApiClient {
         throw new ErrorConfigFileNotParsed({
           filepath: filepath,
           cause: e.message,
-        })
+        });
       }
     }
 
-    if ((config as ApiClientConfigFromKeys).publicKey && (config as ApiClientConfigFromKeys).privateKey && (config as ApiClientConfigFromKeys).accountId) {
+    if (
+      (config as ApiClientConfigFromKeys).publicKey &&
+      (config as ApiClientConfigFromKeys).privateKey &&
+      (config as ApiClientConfigFromKeys).accountId
+    ) {
       const cfg = config as ApiClientConfigFromKeys;
 
       Store.set('publicKey', cfg.publicKey);
@@ -97,74 +142,80 @@ export class ApiClient {
   }
 
   public async getDepositAddress(): Promise<DepositAddressResponseDTO> {
-    return this.call<DepositAddressResponseDTO>('GET', `${ApiEndpoints.assets.deposit}?currencyId=${PRIMARY_CRYPTO_CURRENCY_ID}`);
+    return this.call<DepositAddressResponseDTO>(
+      'GET',
+      `${ApiEndpoints.assets.deposit}?currencyId=${PRIMARY_CRYPTO_CURRENCY_ID}`,
+    );
   }
 
-  public async createPayIn(params: CreatePayInDTO): Promise<CreatePayInResponseDTO> {
-    return this.call<CreatePayInResponseDTO, CreatePayInDTO>('POST', ApiEndpoints.invoices.payin, params);
+  public async getBanks(params?: BanksRequestDto): Promise<BanksResponseDTO> {
+    return this.call<BanksResponseDTO>(
+      'GET',
+      `${ApiEndpoints.banks.list}`,
+      params,
+    );
   }
 
-  public async createPayInSync(params: CreatePayInDTO, TTLSeconds: number = 15, RetryDelaySeconds: number = 1): Promise<CreatePayInSyncResponseDTO> {
-    return new Promise(async (resolve, reject) => {
-      const timeEnd = new Date().getTime() + TTLSeconds * 1000;
-      const result = await this.call<CreatePayInResponseDTO, CreatePayInDTO>('POST', ApiEndpoints.invoices.payin, params).catch((error) => reject(error));
-      if (!result || result.status !== 'new') {
-        return reject(new ErrorCredentialsNotFound({
-          cause: 'canceled_by_service'
-        }));
-      }
-
-      let inProcess = false;
-      const interval = setInterval(async () => {
-        if (inProcess) return;
-        inProcess = true;
-
-        try {
-          const credentials = await this.call<CreatePayInSyncResponseDTO>('GET', ApiEndpoints.invoices.credentials.replace(':id', result.id));
-
-          if (credentials) {
-            clearInterval(interval);
-            return resolve(credentials);
-          }
-        } catch (e: any) {
-          if (e.error === 'ERROR_CREDENTIALS_NOT_FOUND') {
-            if (this.debug) {
-              console.log('Find in process....');
-            }
-          }
-
-          if (e.error === 'DEAL_CANCELED') {
-            clearInterval(interval);
-            return reject( new ErrorCredentialsNotFound({
-              cause: 'credentials_find_timeout'
-            }));
-          }
-        }
-
-
-        const now = new Date().getTime();
-        if (now > timeEnd) {
-          clearInterval(interval);
-          return reject(new ErrorCredentialsNotFound({
-            cause: 'credentials_find_timeout'
-          }));
-        }
-
-        inProcess = false;
-      }, RetryDelaySeconds * 1000)
-    })
+  public async createPayIn(
+    params: CreatePayInDTO,
+  ): Promise<CreatePayInResponseDTO> {
+    return this.call<CreatePayInResponseDTO, CreatePayInDTO>(
+      'POST',
+      ApiEndpoints.invoices.payin,
+      params,
+    );
   }
 
   public async getStatus(id: string): Promise<InvoiceDTO> {
-    return this.call<InvoiceDTO>('GET', ApiEndpoints.invoices.info.replace(':id', id));
+    return this.call<InvoiceDTO>(
+      'GET',
+      ApiEndpoints.invoices.info.replace(':id', id),
+    );
   }
 
-  public async createPayOut(params: CreatePayOutDTO): Promise<CreatePayOutResponseDTO> {
-    return this.call<CreatePayOutResponseDTO, CreatePayOutDTO>('POST', ApiEndpoints.invoices.payout, params);
+  public async createPayOut(
+    params: CreatePayOutDTO,
+  ): Promise<CreatePayOutResponseDTO> {
+    return this.call<CreatePayOutResponseDTO, CreatePayOutDTO>(
+      'POST',
+      ApiEndpoints.invoices.payout,
+      params,
+    );
   }
 
-  public async quote(params: GetQuoteDTO): Promise<GetQuoteResponseDTO> {
-    return this.call<GetQuoteResponseDTO>('GET', `${ApiEndpoints.fx.quote}?amount=${params.amount}&currency_from=${params.currencyFrom}&currency_to=${params.currencyTo}`);
+  public async createTlv(params: CreateTlvDTO): Promise<CreateTlvResponseDTO> {
+    return this.call<CreateTlvResponseDTO, CreateTlvDTO>(
+      'POST',
+      ApiEndpoints.invoices.tlv,
+      params,
+    );
+  }
+
+  public async getInvoiceCredentials(
+    id: string,
+  ): Promise<InvoiceCredentialsDTO> {
+    return this.call<InvoiceCredentialsDTO>(
+      'GET',
+      ApiEndpoints.invoices.credentials.replace(':id', id),
+    );
+  }
+
+  public async quote(params: GetQuoteNewDTO): Promise<GetQuoteNewResponseDTO> {
+    return this.call<GetQuoteNewResponseDTO>(
+      'POST',
+      `${ApiEndpoints.fx.quoteNew}`,
+      params,
+    );
+  }
+
+  public async quoteTlv(
+    params: GetQuoteTlvDTO,
+  ): Promise<GetQuoteTlvResponseDTO> {
+    return this.call<GetQuoteTlvResponseDTO>(
+      'POST',
+      `${ApiEndpoints.fx.quoteTlv}`,
+      params,
+    );
   }
 
   public setDebug(debug: boolean) {
@@ -173,7 +224,7 @@ export class ApiClient {
 
   // private
   private getHeaders() {
-    const headers: {[key: string]: string} = {
+    const headers: { [key: string]: string } = {
       Accept: 'application/json',
       'Accept-Encoding': 'deflate',
       'Cache-Control': 'no-cache',
@@ -183,12 +234,15 @@ export class ApiClient {
       Host: this.uri.hostname,
       Origin: 'https://' + this.uri.hostname,
       pragma: 'no-cache',
-    }
+    };
 
     return headers;
   }
 
-  private getRequestOptions(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path?: string) {
+  private getRequestOptions(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path?: string,
+  ) {
     return {
       hostname: this.uri.hostname,
       port: this.uri.port || 443,
@@ -202,7 +256,7 @@ export class ApiClient {
     const accessToken = Store.get('accessToken');
     const refreshToken = Store.get('refreshToken');
 
-    if (accessToken && !isRenew) { 
+    if (accessToken && !isRenew) {
       const payload = jwtDecode<{ exp: number }>(accessToken);
       const expired = dayjs.unix(payload.exp || 0);
       const diff = expired.diff(dayjs(), 'second');
@@ -212,13 +266,19 @@ export class ApiClient {
     }
 
     if (refreshToken) {
-      const options = this.getRequestOptions('POST', ApiEndpoints.token.refresh);
+      const options = this.getRequestOptions(
+        'POST',
+        ApiEndpoints.token.refresh,
+      );
       const payload = {
-        refresh_token: refreshToken
+        refresh_token: refreshToken,
       };
 
       try {
-        const result = await this.doRequest<AccessTokenResponseDTO>(options, payload);
+        const result = await this.doRequest<AccessTokenResponseDTO>(
+          options,
+          payload,
+        );
         Store.set('accessToken', result.access_token);
         Store.set('refreshToken', result.refresh_token);
       } catch (e) {
@@ -244,15 +304,21 @@ export class ApiClient {
       public_key: Store.get('publicKey'),
     } as AccessTokenRequestDTO;
 
-    const result = await this.doRequest<AccessTokenResponseDTO>(options, payload);
+    const result = await this.doRequest<AccessTokenResponseDTO>(
+      options,
+      payload,
+    );
     Store.set('accessToken', result.access_token);
     Store.set('refreshToken', result.refresh_token);
 
     return;
   }
 
-  private async call<T, P = {}>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, payload?: P): Promise<T>
-  {
+  private async call<T, P = {}>(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    payload?: P,
+  ): Promise<T> {
     await this.updateToken();
     const options = this.getRequestOptions(method, path);
     this.patchRequestOptions(options);
@@ -269,16 +335,25 @@ export class ApiClient {
     }
   }
 
-  private doRequest<T>(options: https.RequestOptions, payload?: any): Promise<T> {
+  private doRequest<T>(
+    options: https.RequestOptions,
+    payload?: any,
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       let status;
       const req = https.request(options, (result) => {
         const buffer: string[] = [];
-        result.on('data', (data: Buffer) => buffer.push(data.toString('utf-8')));
+        result.on('data', (data: Buffer) =>
+          buffer.push(data.toString('utf-8')),
+        );
 
         result.on('end', () => {
           if (this.debug) {
-            console.log(`${options.method}: ${options.path} [${result.statusCode}]`, 'data:', payload);
+            console.log(
+              `${options.method}: ${options.path} [${result.statusCode}]`,
+              'data:',
+              payload,
+            );
           }
 
           if (result.statusCode !== undefined && result.statusCode > 302) {
@@ -299,7 +374,6 @@ export class ApiClient {
               //
             }
           }
-          
 
           if (result.statusCode == 401 || result.statusCode == 400) {
             reject(
@@ -308,8 +382,8 @@ export class ApiClient {
                 method: options.method,
                 path: options.path,
                 payload: payload,
-                cause: result.statusMessage
-              })
+                cause: result.statusMessage,
+              }),
             );
             return;
           }
@@ -321,8 +395,8 @@ export class ApiClient {
                 method: options.method,
                 path: options.path,
                 payload: payload,
-                cause: result.statusMessage
-              })
+                cause: result.statusMessage,
+              }),
             );
             return;
           }
@@ -334,8 +408,8 @@ export class ApiClient {
                 method: options.method,
                 path: options.path,
                 payload: payload,
-                cause: result.statusMessage
-              })
+                cause: result.statusMessage,
+              }),
             );
             return;
           }
@@ -352,8 +426,8 @@ export class ApiClient {
                 path: options.path,
                 payload: payload,
                 location: result.headers.location,
-                cause: 'Unprocessed redirect'
-              })
+                cause: 'Unprocessed redirect',
+              }),
             );
             return;
           }
@@ -370,12 +444,11 @@ export class ApiClient {
                 path: options.path,
                 payload: payload,
                 location: result.headers.location,
-                cause: 'Unknown error'
-              })
+                cause: 'Unknown error',
+              }),
             );
             return;
           }
-
 
           const data = buffer.join('');
           if (data.length === 0) {
@@ -392,8 +465,8 @@ export class ApiClient {
                 method: options.method,
                 path: options.path,
                 payload: payload,
-                cause: 'Error parse response'
-              })
+                cause: 'Error parse response',
+              }),
             );
           }
         });
@@ -406,8 +479,8 @@ export class ApiClient {
             method: options.method,
             path: options.path,
             payload: payload,
-            cause: e.message
-          })
+            cause: e.message,
+          }),
         );
       });
 

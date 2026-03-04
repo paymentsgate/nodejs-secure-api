@@ -6,9 +6,9 @@ import { Config } from './constant';
 
   try {
     const result = await client.quote({
-      currencyFrom: 'RUB',
-      currencyTo: 'EUR',
-      amount: 5.20,
+      currency_from: 'RUB',
+      currency_to: 'EUR',
+      amount: 5.2,
     });
     console.log(result);
   } catch (e) {
